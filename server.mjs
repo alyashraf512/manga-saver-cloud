@@ -20,7 +20,7 @@ const tessMin = fs.readFileSync(path.join(__dirname, 'node_modules/tesseract.js/
 const workerMin = fs.readFileSync(path.join(__dirname, 'node_modules/tesseract.js/dist/worker.min.js'));
 const coreDir = path.join(__dirname, 'node_modules/tesseract.js-core');
 
-app.get('/__local/ocr.html', (_req, res) => res.type('text/html').send(ocrHtml));
+app.get('/__local/ocr.html', (_req, res) => res.type('text/html').send(ocrHtml.split('__SRV_TOKEN__').join(TOKEN)));
 app.get('/__local/ocr/tesseract.min.js', (_req, res) => res.type('application/javascript').send(tessMin));
 app.get('/__local/ocr/worker.min.js', (_req, res) => res.type('application/javascript').send(workerMin));
 app.get('/__local/ocr/:file', (req, res) => {
@@ -95,6 +95,63 @@ async function recycleWorker(w) {
   if (idx >= 0) workers[idx] = fresh;
   releaseWorker(fresh);
 }
+
+// Server-side translation with provider chain (gtx -> MyMemory)
+async function trGtx(texts, sl) {
+  const qs = texts.map(t => 'q=' + encodeURIComponent(t)).join('&');
+  const u = 'https://translate.googleapis.com/translate_a/single?client=gtx&sl=' +
+    encodeURIComponent(sl) + '&tl=ar&dt=t&' + qs;
+  const ctrl = new AbortController();
+  const to = setTimeout(() => ctrl.abort(), 15000);
+  try {
+    const r = await fetch(u, { signal: ctrl.signal, headers: { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36' } });
+    if (!r.ok) throw new Error('gtx ' + r.status);
+    const j = await r.json();
+    if (!Array.isArray(j) || !Array.isArray(j[0])) throw new Error('gtx bad shape');
+    const first = j[0];
+    // single-q returns [[seg,...]] ; multi-q returns [[ [seg..] ], [ [seg..] ], ...]
+    if (texts.length === 1) {
+      return [first.map(s => s[0]).join('')];
+    }
+    return first.map(segs => segs.map(s => s[0]).join(''));
+  } finally { clearTimeout(to); }
+}
+
+async function trMyMemory(text, sl) {
+  const u = 'https://api.mymemory.translated.net/get?q=' + encodeURIComponent(text) +
+    '&langpair=' + encodeURIComponent(sl + '|ar');
+  const ctrl = new AbortController();
+  const to = setTimeout(() => ctrl.abort(), 15000);
+  try {
+    const r = await fetch(u, { signal: ctrl.signal });
+    if (!r.ok) throw new Error('mm ' + r.status);
+    const j = await r.json();
+    const t = j && j.responseData && j.responseData.translatedText;
+    if (!t || /MYMEMORY WARNING|QUERY LENGTH LIMIT|INVALID/i.test(t)) throw new Error('mm bad');
+    return t;
+  } finally { clearTimeout(to); }
+}
+
+app.post('/translate', checkAuth, express.json({ limit: '1mb' }), async (req, res) => {
+  const texts = Array.isArray(req.body && req.body.texts) ? req.body.texts.slice(0, 40).map(String) : [];
+  const sl = ['en', 'ja', 'ko', 'zh', 'es'].includes(req.body && req.body.sl) ? req.body.sl : 'en';
+  if (!texts.length) return res.json({ translations: [] });
+  try {
+    const tr = await trGtx(texts, sl);
+    if (tr.length === texts.length && tr.every(t => typeof t === 'string')) {
+      return res.json({ translations: tr, provider: 'gtx' });
+    }
+    throw new Error('gtx count mismatch');
+  } catch (e) {
+    console.log('gtx failed:', e.message);
+  }
+  const out = [];
+  for (const t of texts) {
+    try { out.push(await trMyMemory(t, sl)); }
+    catch (e) { out.push(''); }
+  }
+  res.json({ translations: out, provider: 'mymemory' });
+});
 
 // Auth Middleware
 function checkAuth(req, res, next) {

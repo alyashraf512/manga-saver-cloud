@@ -222,12 +222,30 @@ async function translateBatch(texts, sl) {
       return JSON.parse(MGN.translateAll(JSON.stringify(texts), sl));
     } catch (e) {}
   }
+  if (isCloudEnv()) {
+    try {
+      var r = await fetch(location.origin + '/translate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-token': '__SRV_TOKEN__' },
+        body: JSON.stringify({ texts: texts, sl: sl })
+      });
+      if (r.ok) {
+        var j = await r.json();
+        if (j && Array.isArray(j.translations)) return j.translations;
+      }
+    } catch (e) {}
+    return texts.map(function () { return ''; });
+  }
   return await Promise.all(texts.map(function (t) { return translateOne(t, sl); }));
 }
 
 async function translateOne(text, sl) {
   if (typeof window.MGN !== 'undefined' && MGN.translate) {
     try { return await Promise.resolve(MGN.translate(text, sl)); } catch (e) {}
+  }
+  if (isCloudEnv()) {
+    var rr = await translateBatch([text], sl);
+    return rr && rr.length ? rr[0] : '';
   }
   try {
     var u = 'https://translate.googleapis.com/translate_a/single?client=gtx&sl=' +
