@@ -111,7 +111,33 @@ app.get('/health', (_req, res) => {
 });
 
 // Diagnostics: full pipeline probe with captured texts (POST raw image like /page)
-app.post('/diag', checkAuth, express.raw({ type: 'image/*', limit: '12mb' }), async (req, res) => {
+app.get('/diag-gtx', checkAuth, async (req, res) => {
+  const worker = await acquireWorker();
+  if (!worker) return res.status(429).json({ error: 'busy' });
+  try {
+    const r = await worker.page.evaluate(async () => {
+      const out = {};
+      for (const url of [
+        'https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=ar&dt=t&q=hello%20world',
+        'https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=en&tl=ar&q=hello'
+      ]) {
+        try {
+          const f = await fetch(url);
+          const t = await f.text();
+          out[url.includes('gtx') ? 'gtx' : 'clients5'] = { status: f.status, body: t.slice(0, 200) };
+        } catch (e) { out[url.includes('gtx') ? 'gtx' : 'clients5'] = { err: String(e) }; }
+      }
+      return out;
+    });
+    releaseWorker(worker);
+    res.json(r);
+  } catch (e) {
+    recycleWorker(worker).catch(() => {});
+    res.status(500).json({ error: String(e && e.message || e) });
+  }
+});
+
+app.post('/diag' , checkAuth, express.raw({ type: 'image/*', limit: '12mb' }), async (req, res) => {
   if (!Buffer.isBuffer(req.body) || req.body.length < 100) return res.status(400).json({ error: 'Invalid image payload' });
   const worker = await acquireWorker();
   if (!worker) return res.status(429).json({ error: 'busy' });
