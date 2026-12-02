@@ -1,0 +1,193 @@
+import express from 'express';
+import multer from 'multer';
+import puppeteer from 'puppeteer-core';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PORT = parseInt(process.env.PORT || '7860', 10);
+const TOKEN = (process.env.TOKEN || '').trim();
+const POOL_SIZE = Math.min(3, Math.max(1, parseInt(process.env.POOL_SIZE || '2', 10)));
+const MAX_QUEUE = 12;
+
+const app = express();
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 12 * 1024 * 1024, files: 4 } });
+
+// Serve local assets inside Chromium so zero external CDN calls happen during OCR
+const ocrHtml = fs.readFileSync(path.join(__dirname, 'ocr.html'), 'utf8');
+const tessMin = fs.readFileSync(path.join(__dirname, 'node_modules/tesseract.js/dist/tesseract.min.js'));
+const workerMin = fs.readFileSync(path.join(__dirname, 'node_modules/tesseract.js/dist/worker.min.js'));
+const coreDir = path.join(__dirname, 'node_modules/tesseract.js-core');
+
+app.get('/__local/ocr.html', (_req, res) => res.type('text/html').send(ocrHtml));
+app.get('/__local/ocr/tesseract.min.js', (_req, res) => res.type('application/javascript').send(tessMin));
+app.get('/__local/ocr/worker.min.js', (_req, res) => res.type('application/javascript').send(workerMin));
+app.get('/__local/ocr/:file', (req, res) => {
+  const safe = path.basename(req.params.file);
+  const full = path.join(coreDir, safe);
+  if (!fs.existsSync(full)) return res.sendStatus(404);
+  res.type(safe.endsWith('.wasm') ? 'application/wasm' : 'application/javascript').sendFile(full);
+});
+app.get('/__local/tessdata/:file', (req, res) => {
+  const safe = path.basename(req.params.file);
+  const full = path.join(__dirname, 'tessdata', safe);
+  if (!fs.existsSync(full)) return res.sendStatus(404);
+  res.type('application/octet-stream').sendFile(full);
+});
+
+// Browser & Tab Pool
+let browser = null;
+const workers = []; // { id, page, busy, jobs }
+const waitQueue = [];
+
+async function createWorker(id) {
+  const page = await browser.newPage();
+  await page.setViewport({ width: 1280, height: 1800, deviceScaleFactor: 1 });
+  page.on('pageerror', () => {});
+  await page.goto(`http://127.0.0.1:${PORT}/__local/ocr.html`, { waitUntil: 'domcontentloaded', timeout: 30000 });
+  await page.waitForFunction(() => Boolean(window.TR && window.TR.runCloud), { timeout: 20000 });
+  return { id, page, busy: false, jobs: 0 };
+}
+
+async function initPool() {
+  browser = await puppeteer.launch({
+    executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || '/usr/bin/chromium',
+    headless: 'new',
+    args: [
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-gpu',
+      '--no-first-run',
+      '--no-zygote'
+    ]
+  });
+  for (let i = 0; i < POOL_SIZE; i++) {
+    workers.push(await createWorker(i));
+  }
+}
+
+function acquireWorker() {
+  const free = workers.find(w => !w.busy);
+  if (free) {
+    free.busy = true;
+    return Promise.resolve(free);
+  }
+  if (waitQueue.length >= MAX_QUEUE) return Promise.resolve(null);
+  return new Promise(resolve => waitQueue.push(resolve));
+}
+
+function releaseWorker(w) {
+  w.jobs++;
+  const next = waitQueue.shift();
+  if (next) {
+    next(w);
+  } else {
+    w.busy = false;
+  }
+}
+
+async function recycleWorker(w) {
+  try { await w.page.close(); } catch {}
+  const idx = workers.indexOf(w);
+  const fresh = await createWorker(w.id);
+  if (idx >= 0) workers[idx] = fresh;
+  releaseWorker(fresh);
+}
+
+// Auth Middleware
+function checkAuth(req, res, next) {
+  if (!TOKEN) return res.status(500).json({ error: 'Server TOKEN not configured' });
+  const got = (req.headers['x-token'] || '').trim();
+  if (got !== TOKEN) return res.status(401).json({ error: 'Unauthorized' });
+  next();
+}
+
+// Health check
+app.get('/health', (_req, res) => {
+  const busy = workers.filter(w => w.busy).length;
+  res.json({ ok: true, pool: workers.length, busy, queued: waitQueue.length, version: '1' });
+});
+
+// Single page processing
+async function processBuffer(buf, srcLang) {
+  const worker = await acquireWorker();
+  if (!worker) {
+    const err = new Error('Server busy');
+    err.status = 429;
+    throw err;
+  }
+  const t0 = Date.now();
+  const b64 = buf.toString('base64');
+  try {
+    const result = await Promise.race([
+      worker.page.evaluate(
+        (imgB64, lang) => window.TR.runCloud(imgB64, lang),
+        b64,
+        srcLang
+      ),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('Page OCR timeout')), 75000))
+    ]);
+    const sec = ((Date.now() - t0) / 1000).toFixed(2);
+    if (worker.jobs >= 80) {
+      recycleWorker(worker).catch(() => {});
+    } else {
+      releaseWorker(worker);
+    }
+    return { ...result, sec };
+  } catch (err) {
+    recycleWorker(worker).catch(() => {});
+    throw err;
+  }
+}
+
+app.post('/page', checkAuth, express.raw({ type: 'image/*', limit: '12mb' }), async (req, res) => {
+  if (!Buffer.isBuffer(req.body) || req.body.length < 100) {
+    return res.status(400).json({ error: 'Invalid image payload' });
+  }
+  const src = ['en', 'ja', 'ko', 'zh', 'es'].includes(req.query.src) ? req.query.src : 'en';
+  try {
+    const out = await processBuffer(req.body, src);
+    res.set('x-bubbles', String(out.n || 0));
+    res.set('x-leftover', String(out.leftover || 0));
+    res.set('x-seconds', String(out.sec));
+    if (!out.n || !out.img) {
+      return res.status(204).end();
+    }
+    const jpeg = Buffer.from(out.img, 'base64');
+    res.type('image/jpeg').status(200).send(jpeg);
+  } catch (err) {
+    if (err.status === 429) {
+      res.set('Retry-After', '3');
+      return res.status(429).json({ error: 'Busy' });
+    }
+    res.status(500).json({ error: 'Processing failed' });
+  }
+});
+
+// Optional batch endpoint (up to 4 pages)
+app.post('/pages', checkAuth, upload.array('pages', 4), async (req, res) => {
+  if (!req.files || !req.files.length) return res.status(400).json({ error: 'No pages uploaded' });
+  const src = ['en', 'ja', 'ko', 'zh', 'es'].includes(req.query.src) ? req.query.src : 'en';
+  try {
+    const results = await Promise.all(req.files.map(async (f, idx) => {
+      const r = await processBuffer(f.buffer, src);
+      return { index: idx, bubbles: r.n || 0, leftover: r.leftover || 0, seconds: r.sec, img: r.img || null };
+    }));
+    res.json({ results });
+  } catch (err) {
+    if (err.status === 429) {
+      res.set('Retry-After', '4');
+      return res.status(429).json({ error: 'Busy' });
+    }
+    res.status(500).json({ error: 'Batch failed' });
+  }
+});
+
+app.listen(PORT, '0.0.0.0', async () => {
+  await initPool();
+  console.log(`Manga Saver OCR server listening on :${PORT} (pool=${POOL_SIZE})`);
+});
+
+

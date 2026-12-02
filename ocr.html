@@ -1,0 +1,435 @@
+<!doctype html><meta charset="utf-8"><body><script src="ocr/tesseract.min.js"></script><script>
+var workers = {},
+    LANGS = { en: 'eng', es: 'spa', zh: 'chi_sim', ja: 'jpn', ko: 'kor' },
+    TL = { es: 'es', en: 'en', zh: 'zh-CN', ja: 'ja', ko: 'ko' };
+
+function isCloudEnv() {
+  return location.pathname.indexOf('/__local/') === 0;
+}
+
+function done(id, ok, v) {
+  try { MGN.ocrResult(id, ok, v); } catch (e) { window.__res = [id, ok, v]; }
+}
+
+async function getWorker(name, psm) {
+  var w = workers[name];
+  if (!w) {
+    for (var o in workers) {
+      try { await workers[o].terminate(); } catch (e) {}
+      delete workers[o];
+    }
+    var base = isCloudEnv() ? location.origin + '/__local/ocr/' : location.origin + '/ocr/';
+    var langPath = isCloudEnv() ? location.origin + '/__local/tessdata' : 'https://tessdata.projectnaptha.com/4.0.0_fast';
+    w = await Tesseract.createWorker(name, 1, {
+      workerPath: base + 'worker.min.js',
+      corePath: base,
+      langPath: langPath,
+      workerBlobURL: false,
+      gzip: true
+    });
+    workers[name] = w;
+    w.__psm = -1;
+  }
+  if (w.__psm !== psm) {
+    await w.setParameters({
+      tessedit_pageseg_mode: String(psm),
+      preserve_interword_spaces: '1'
+    });
+    w.__psm = psm;
+  }
+  return w;
+}
+
+function wrap(ctx, text, maxW) {
+  var words = text.split(/\s+/), lines = [], cur = '';
+  words.forEach(function (w) {
+    var t = cur ? cur + ' ' + w : w;
+    if (ctx.measureText(t).width > maxW && cur) {
+      lines.push(cur);
+      cur = w;
+    } else {
+      cur = t;
+    }
+  });
+  if (cur) lines.push(cur);
+  return lines;
+}
+
+// OCR text cleanup for Latin/English comics
+function cleanOcrText(raw, cjk) {
+  if (!raw) return '';
+  var t = raw.replace(/\s*\n\s*/g, ' ').replace(/\s+/g, cjk ? '' : ' ').trim();
+  if (cjk) return t;
+
+  var tokens = t.split(' ').map(function (tok) {
+    if (/^[A-Z0-9'’\-.,!?]+$/.test(tok)) {
+      tok = tok.replace(/(?<=[A-Z])0(?=[A-Z])/g, 'O')
+               .replace(/(?<=[A-Z])1(?=[A-Z])/g, 'I')
+               .replace(/^1(?=[A-Z]{2,})/, 'I')
+               .replace(/^0(?=[A-Z]{2,})/, 'O');
+    }
+    if (tok === '1' || tok === '|') return 'I';
+    return tok;
+  }).filter(function (tok) {
+    var letters = (tok.match(/[A-Za-z\u00c0-\u00ff]/g) || []).length;
+    if (letters === 0) return false;
+    if (tok.length < 2 && !/^[AIai]$/.test(tok)) return false;
+    return (letters / tok.length) >= 0.7;
+  });
+
+  return tokens.join(' ').trim();
+}
+
+function letterStats(s) {
+  var clean = (s || '').replace(/\s+/g, '');
+  var letters = (clean.match(/[A-Za-z\u00c0-\u00ff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/g) || []).length;
+  return { len: clean.length, letters: letters, ratio: clean.length ? letters / clean.length : 0 };
+}
+
+// Connected component bubble detection (white, tinted, and dark/black bubbles)
+function labelComp(c, mode) {
+  var W = c.width, H = c.height, sc = Math.min(1, 700 / W), w = Math.round(W * sc), h = Math.round(H * sc);
+  var t = document.createElement('canvas'); t.width = w; t.height = h;
+  var tc = t.getContext('2d'); tc.drawImage(c, 0, 0, w, h);
+  var d = tc.getImageData(0, 0, w, h).data;
+  var mk = new Uint8Array(w * h);
+
+  for (var i = 0; i < w * h; i++) {
+    var r = d[i * 4], g = d[i * 4 + 1], b = d[i * 4 + 2];
+    var avg = (r + g + b) / 3;
+    var spread = Math.max(r, g, b) - Math.min(r, g, b);
+    if (mode === 'dark') mk[i] = avg < 55 ? 1 : 0;
+    else if (mode === 'tinted') mk[i] = (avg > 155 && avg <= 220 && spread < 35) ? 1 : 0;
+    else mk[i] = avg > 220 ? 1 : 0;
+  }
+
+  var R = 2, e1 = new Uint8Array(w * h);
+  for (var y = 0; y < h; y++) for (var x = 0; x < w; x++) {
+    var ok = 1;
+    for (var k = -R; k <= R && ok; k++) { var xx = x + k; if (xx < 0 || xx >= w || !mk[y * w + xx]) ok = 0; }
+    e1[y * w + x] = ok;
+  }
+  var m = new Uint8Array(w * h);
+  for (var y = 0; y < h; y++) for (var x = 0; x < w; x++) {
+    var ok = 1;
+    for (var k = -R; k <= R && ok; k++) { var yy = y + k; if (yy < 0 || yy >= h || !e1[yy * w + x]) ok = 0; }
+    m[y * w + x] = ok;
+  }
+
+  var lab = new Int32Array(w * h), st = new Int32Array(w * h), n = 0, info = [null];
+  for (var p = 0; p < w * h; p++) {
+    if (!m[p] || lab[p]) continue;
+    n++;
+    var sp = 0, area = 0, x0 = w, y0 = h, x1 = 0, y1 = 0, edge = false, cutSeam = false;
+    st[sp++] = p; lab[p] = n;
+    while (sp) {
+      var q = st[--sp], qx = q % w, qy = (q - qx) / w;
+      area++;
+      if (qx < x0) x0 = qx; if (qx > x1) x1 = qx;
+      if (qy < y0) y0 = qy; if (qy > y1) y1 = qy;
+      if (qx === 0 || qx === w - 1) edge = true;
+      if (qy === 0 || qy === h - 1) { edge = true; cutSeam = true; }
+      if (qx > 0 && m[q - 1] && !lab[q - 1]) { lab[q - 1] = n; st[sp++] = q - 1; }
+      if (qx < w - 1 && m[q + 1] && !lab[q + 1]) { lab[q + 1] = n; st[sp++] = q + 1; }
+      if (qy > 0 && m[q - w] && !lab[q - w]) { lab[q - w] = n; st[sp++] = q - w; }
+      if (qy < h - 1 && m[q + w] && !lab[q + w]) { lab[q + w] = n; st[sp++] = q + w; }
+    }
+    var bw = x1 - x0 + 1, bh = y1 - y0 + 1;
+    var valid = (!edge || area < w * h * 0.14) &&
+                area >= 180 &&
+                bw <= w * 0.96 &&
+                bh <= h * 0.85 &&
+                area < w * h * 0.32 &&
+                (area / (bw * bh)) > 0.26;
+    info.push({ ok: valid, cutSeam: cutSeam, x0: x0, y0: y0, x1: x1, y1: y1 });
+  }
+
+  for (var l = 1; l <= n; l++) {
+    var f = info[l];
+    if (f.ok) { f.rmin = new Int16Array(h).fill(32000); f.rmax = new Int16Array(h).fill(-1); }
+  }
+  for (var y = 0; y < h; y++) for (var x = 0; x < w; x++) {
+    var l = lab[y * w + x];
+    if (!l) continue;
+    var f = info[l];
+    if (!f.ok) continue;
+    if (x < f.rmin[y]) f.rmin[y] = x;
+    if (x > f.rmax[y]) f.rmax[y] = x;
+  }
+  return { lab: lab, w: w, h: h, sc: sc, info: info, mode: mode, dark: mode === 'dark' };
+}
+
+function sampleBubbleBg(ctx, L, f) {
+  var s = 1 / L.sc;
+  var cx = Math.round(((f.x0 + f.x1) / 2) * s);
+  var cy = Math.round((f.y0 + 3) * s);
+  try {
+    var px = ctx.getImageData(Math.max(0, cx), Math.max(0, cy), 1, 1).data;
+    return 'rgb(' + px[0] + ',' + px[1] + ',' + px[2] + ')';
+  } catch (e) {
+    return L.dark ? '#0b0b0b' : '#ffffff';
+  }
+}
+
+function eraseComp(ctx, L, f, col) {
+  var s = 1 / L.sc, pad = 3;
+  ctx.fillStyle = col;
+  for (var y = 0; y < L.h; y++) {
+    if (f.rmax[y] < 0) continue;
+    ctx.fillRect((f.rmin[y] - pad) * s, (y - 0.5) * s - 1, (f.rmax[y] - f.rmin[y] + 1 + 2 * pad) * s, s + 2);
+  }
+}
+
+function typesetIn(ctx, text, x, y, w, h, col, base) {
+  var fs = base;
+  ctx.direction = 'rtl';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'top';
+  ctx.fillStyle = col;
+  var lines, minfs = Math.max(10, Math.round(base * 0.55));
+  for (;;) {
+    ctx.font = 'bold ' + fs + 'px "Noto Sans Arabic","Noto Naskh Arabic",Tahoma,Arial,sans-serif';
+    lines = wrap(ctx, text, w);
+    if (lines.length * fs * 1.28 <= h || fs <= minfs) break;
+    fs -= 1;
+  }
+  var th = lines.length * fs * 1.28;
+  var ty = y + Math.max(0, (h - th) / 2);
+  lines.forEach(function (l, i) {
+    ctx.fillText(l, x + w / 2, ty + i * fs * 1.28, w);
+  });
+}
+
+async function translateBatch(texts, sl) {
+  if (!texts.length) return [];
+  if (typeof window.MGN !== 'undefined' && MGN.translateAll) {
+    try {
+      return JSON.parse(MGN.translateAll(JSON.stringify(texts), sl));
+    } catch (e) {}
+  }
+  return await Promise.all(texts.map(function (t) { return translateOne(t, sl); }));
+}
+
+async function translateOne(text, sl) {
+  if (typeof window.MGN !== 'undefined' && MGN.translate) {
+    try { return await Promise.resolve(MGN.translate(text, sl)); } catch (e) {}
+  }
+  try {
+    var u = 'https://translate.googleapis.com/translate_a/single?client=gtx&sl=' +
+            encodeURIComponent(sl) + '&tl=ar&dt=t&q=' + encodeURIComponent(text);
+    var res = await fetch(u);
+    if (!res.ok) return '';
+    var data = await res.json();
+    var out = '';
+    if (Array.isArray(data && data[0])) {
+      data[0].forEach(function (seg) { if (seg && seg[0]) out += seg[0]; });
+    }
+    return out.trim();
+  } catch (e) {
+    return '';
+  }
+}
+
+async function ocrBubbleCrop(w6, oc, Lx, fx, cjk) {
+  var s2 = 1 / Lx.sc;
+  var cx0 = Math.max(0, Math.floor(fx.x0 * s2));
+  var cy0 = Math.max(0, Math.floor(fx.y0 * s2));
+  var cw = Math.min(oc.width - cx0, Math.ceil((fx.x1 - fx.x0 + 1) * s2));
+  var ch = Math.min(oc.height - cy0, Math.ceil((fx.y1 - fx.y0 + 1) * s2));
+  if (cw < 36 || ch < 24) return null;
+
+  var cc = document.createElement('canvas'), ff = cw < 700 ? 2 : 1;
+  cc.width = cw * ff; cc.height = ch * ff;
+  var x2 = cc.getContext('2d');
+  x2.fillStyle = '#fff'; x2.fillRect(0, 0, cc.width, cc.height);
+  x2.drawImage(oc, cx0, cy0, cw, ch, 0, 0, cc.width, cc.height);
+
+  var mm = Math.max(2, Math.round((fx.x1 - fx.x0) * 0.04));
+  x2.fillStyle = '#fff';
+  for (var yy = fx.y0; yy <= fx.y1; yy++) {
+    var py = ((yy - 0.5) * s2 - cy0) * ff, ph = s2 * ff + 1;
+    if (fx.rmax[yy] < 0 || yy < fx.y0 + mm || yy > fx.y1 - mm) {
+      x2.fillRect(0, py, cc.width, ph);
+      continue;
+    }
+    var lx = ((fx.rmin[yy] + mm) * s2 - cx0) * ff;
+    var rx = ((fx.rmax[yy] - mm + 1) * s2 - cx0) * ff;
+    if (lx > 0) x2.fillRect(0, py, lx, ph);
+    if (rx < cc.width) x2.fillRect(rx, py, cc.width - rx, ph);
+  }
+
+  var id = x2.getImageData(0, 0, cc.width, cc.height).data, ink = 0, tot = (cc.width * cc.height) / 16;
+  for (var q = 0; q < id.length; q += 64) {
+    if ((id[q] + id[q + 1] + id[q + 2]) / 3 < 115) ink++;
+  }
+  var fr = ink / Math.max(1, tot);
+  if (fr < 0.006 || fr > 0.58) return null;
+
+  var r6 = await w6.recognize(cc);
+  var raw = r6.data.text || '';
+  var cleaned = cleanOcrText(raw, cjk);
+  var st = letterStats(cleaned);
+  if (r6.data.confidence < 42 || st.letters < (cjk ? 1 : 2) || st.ratio < 0.7) return null;
+  return cleaned;
+}
+
+async function processCore(b64, lang) {
+  var img = new Image();
+  await new Promise(function (ok, no) {
+    img.onload = ok;
+    img.onerror = function () { no(new Error('img')); };
+    img.src = 'data:image/jpeg;base64,' + b64;
+  });
+
+  var sc = 1, W = img.naturalWidth, H = img.naturalHeight;
+  if (W > 1400) sc = 1400 / W;
+  else if (W < 600) sc = Math.min(3, 900 / W);
+
+  var c = document.createElement('canvas');
+  c.width = Math.round(W * sc); c.height = Math.round(H * sc);
+  var ctx = c.getContext('2d');
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+  ctx.drawImage(img, 0, 0, c.width, c.height);
+
+  var LW = labelComp(c, 'light');
+  var LT = labelComp(c, 'tinted');
+  var LD = labelComp(c, 'dark');
+  var Ls = [LW, LT, LD];
+
+  var oc = document.createElement('canvas');
+  oc.width = c.width; oc.height = c.height;
+  var octx = oc.getContext('2d');
+  octx.drawImage(c, 0, 0);
+  LD.info.forEach(function (f) {
+    if (!f || !f.ok) return;
+    var s = 1 / LD.sc, x = f.x0 * s, y = f.y0 * s, w = (f.x1 - f.x0 + 1) * s, h = (f.y1 - f.y0 + 1) * s;
+    var im = octx.getImageData(x, y, w, h), d = im.data;
+    for (var i = 0; i < d.length; i += 4) {
+      d[i] = 255 - d[i]; d[i + 1] = 255 - d[i + 1]; d[i + 2] = 255 - d[i + 2];
+    }
+    octx.putImageData(im, x, y);
+  });
+
+  var cjk = (lang === 'ja' || lang === 'zh' || lang === 'ko');
+  var psm = (lang === 'ja') ? 5 : 6;
+  var w6 = await getWorker(LANGS[lang] || 'eng', psm);
+
+  var items = [];
+  var seenBoxes = [];
+
+  for (var pi = 0; pi < Ls.length; pi++) {
+    var Lx = Ls[pi];
+    for (var li = 1; li < Lx.info.length; li++) {
+      var fx = Lx.info[li];
+      if (!fx || !fx.ok) continue;
+
+      var dup = seenBoxes.some(function (b) {
+        var ox = Math.max(0, Math.min(b.x1, fx.x1) - Math.max(b.x0, fx.x0));
+        var oy = Math.max(0, Math.min(b.y1, fx.y1) - Math.max(b.y0, fx.y0));
+        var inter = ox * oy;
+        var a1 = (fx.x1 - fx.x0 + 1) * (fx.y1 - fx.y0 + 1);
+        return inter > a1 * 0.5;
+      });
+      if (dup) continue;
+
+      var txt = await ocrBubbleCrop(w6, oc, Lx, fx, cjk);
+      if (!txt) continue;
+
+      seenBoxes.push({ x0: fx.x0, y0: fx.y0, x1: fx.x1, y1: fx.y1 });
+      items.push({ L: Lx, f: fx, txt: txt });
+    }
+  }
+
+  // Reading order: vertical right-to-left for Japanese, top-to-bottom otherwise
+  items.sort(function (a, b) {
+    if (lang === 'ja') {
+      if (Math.abs(a.f.y0 - b.f.y0) > 60) return a.f.y0 - b.f.y0;
+      return b.f.x0 - a.f.x0;
+    }
+    return a.f.y0 - b.f.y0;
+  });
+
+  if (!items.length) return { n: 0, leftover: 0, img: '' };
+
+  var srcLang = TL[lang] || 'auto';
+  var ars = await translateBatch(items.map(function (x) { return x.txt; }), srcLang);
+
+  // Second pass if Latin letters remain in Arabic output
+  for (var i = 0; i < items.length; i++) {
+    if (ars[i] && /[A-Za-z]{3,}/.test(ars[i])) {
+      var stricter = items[i].txt.replace(/[^A-Za-z\s'?!.,]/g, ' ').replace(/\s+/g, ' ').trim();
+      if (stricter.length >= 2) {
+        var retry = await translateOne(stricter, srcLang);
+        if (retry) ars[i] = retry;
+      }
+    }
+  }
+
+  var BASE = Math.max(16, Math.round(c.width * 0.036));
+  var rendered = [];
+
+  for (var gi = 0; gi < items.length; gi++) {
+    var L = items[gi].L, f = items[gi].f, ar = ars[gi];
+    if (!ar) continue;
+    var bg = L.dark ? '#0b0b0b' : (L.mode === 'tinted' ? sampleBubbleBg(ctx, L, f) : '#ffffff');
+    var fg = L.dark ? '#ffffff' : '#111111';
+    eraseComp(ctx, L, f, bg);
+    var s = 1 / L.sc;
+    var bx = f.x0 * s, by = f.y0 * s, bw = (f.x1 - f.x0 + 1) * s, bh = (f.y1 - f.y0 + 1) * s;
+    typesetIn(ctx, ar, bx + bw * 0.10, by + bh * 0.11, bw * 0.80, bh * 0.78, fg, BASE);
+    rendered.push({ L: L, f: f, txt: items[gi].txt, bg: bg, fg: fg });
+  }
+
+  // Post-render QA check in Cloud mode
+  var leftover = 0;
+  if (isCloudEnv() && rendered.length) {
+    var wEng = await getWorker('eng', 6);
+    for (var qi = 0; qi < rendered.length; qi++) {
+      var item = rendered[qi];
+      var rem = await ocrBubbleCrop(wEng, c, item.L, item.f, false);
+      if (rem) {
+        var stRem = letterStats(rem);
+        if (stRem.letters >= 3 && stRem.ratio > 0.7) {
+          var retryAr = await translateOne(item.txt, srcLang);
+          if (retryAr) {
+            eraseComp(ctx, item.L, item.f, item.bg);
+            var s = 1 / item.L.sc;
+            var bx = item.f.x0 * s, by = item.f.y0 * s, bw = (item.f.x1 - item.f.x0 + 1) * s, bh = (item.f.y1 - item.f.y0 + 1) * s;
+            typesetIn(ctx, retryAr, bx + bw * 0.10, by + bh * 0.11, bw * 0.80, bh * 0.78, item.fg, BASE);
+            var rem2 = await ocrBubbleCrop(wEng, c, item.L, item.f, false);
+            if (rem2 && letterStats(rem2).letters >= 3 && letterStats(rem2).ratio > 0.7) leftover++;
+          } else {
+            leftover++;
+          }
+        }
+      }
+    }
+  }
+
+  if (!rendered.length) return { n: 0, leftover: 0, img: '' };
+  var dataUrl = c.toDataURL('image/jpeg', 0.88);
+  return { n: rendered.length, leftover: leftover, img: dataUrl.substring(dataUrl.indexOf(',') + 1) };
+}
+
+async function run(id, b64, lang) {
+  try {
+    var out = await processCore(b64, lang);
+    done(id, true, JSON.stringify({ n: out.n, found: out.n, img: out.img }));
+  } catch (e) {
+    done(id, false, String((e && e.message) || e));
+  }
+}
+
+async function runCloud(b64, lang) {
+  return await processCore(b64, lang);
+}
+
+window.TR = { run: run, runCloud: runCloud };
+if (window.MGN && MGN.ocrReady) MGN.ocrReady();
+</script>
+
+
+################################################################################
+PART 2: ANDROID APP COMPLETE FILES
+################################################################################
+
