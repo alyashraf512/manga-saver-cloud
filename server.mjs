@@ -110,6 +110,48 @@ app.get('/health', (_req, res) => {
   res.json({ ok: true, pool: workers.length, busy, queued: waitQueue.length, version: '1' });
 });
 
+// Diagnostics: canvas + tesseract probe inside a pooled worker
+app.get('/diag', checkAuth, async (req, res) => {
+  const worker = await acquireWorker();
+  if (!worker) return res.status(429).json({ error: 'busy' });
+  try {
+    const r = await worker.page.evaluate(async () => {
+      const out = { ua: navigator.userAgent };
+      try {
+        const c = document.createElement('canvas'); c.width = 220; c.height = 60;
+        const x = c.getContext('2d');
+        x.fillStyle = '#fff'; x.fillRect(0, 0, 220, 60);
+        x.fillStyle = '#000'; x.font = '32px sans-serif'; x.fillText('HELLO WORLD', 5, 40);
+        const px = x.getImageData(0, 0, 220, 60).data;
+        let dark = 0; for (let i = 0; i < px.length; i += 4) if (px[i] < 128) dark++;
+        out.darkPx = dark;
+        out.dataUrlLen = c.toDataURL('image/jpeg', 0.9).length;
+      } catch (e) { out.canvasErr = String(e); }
+      try {
+        const c2 = document.createElement('canvas'); c2.width = 220; c2.height = 60;
+        const x2 = c2.getContext('2d');
+        x2.fillStyle = '#fff'; x2.fillRect(0, 0, 220, 60);
+        x2.fillStyle = '#000'; x2.font = '32px sans-serif'; x2.fillText('HELLO WORLD', 5, 40);
+        const w2 = await Tesseract.createWorker('eng', 1, {
+          workerPath: location.origin + '/__local/ocr/worker.min.js',
+          corePath: location.origin + '/__local/ocr/',
+          langPath: location.origin + '/__local/tessdata',
+          workerBlobURL: false, gzip: true
+        });
+        const rr = await w2.recognize(c2.toDataURL('image/png'));
+        out.ocr = rr.data.text;
+        await w2.terminate();
+      } catch (e) { out.ocrErr = String(e && e.message || e); }
+      return out;
+    });
+    releaseWorker(worker);
+    res.json(r);
+  } catch (e) {
+    recycleWorker(worker).catch(() => {});
+    res.status(500).json({ error: String(e && e.message || e) });
+  }
+});
+
 // Single page processing
 async function processBuffer(buf, srcLang) {
   const worker = await acquireWorker();
