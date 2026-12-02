@@ -197,54 +197,6 @@ app.get('/health', (_req, res) => {
 });
 
 // Diagnostics: full pipeline probe with captured texts (POST raw image like /page)
-app.get('/diag-gtx', checkAuth, async (req, res) => {
-  const worker = await acquireWorker();
-  if (!worker) return res.status(429).json({ error: 'busy' });
-  try {
-    const r = await worker.page.evaluate(async () => {
-      const out = {};
-      const urls = [
-        ['gtx', 'https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=ar&dt=t&q=hello%20world'],
-        ['clients5', 'https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=en&tl=ar&q=hello'],
-        ['geminiApi', 'https://generativelanguage.googleapis.com/v1beta/models?key=invalid']
-      ];
-      for (const [name, url] of urls) {
-        try {
-          const f = await fetch(url);
-          const t = await f.text();
-          out[name] = { status: f.status, body: t.slice(0, 200) };
-        } catch (e) { out[name] = { err: String(e) }; }
-      }
-      return out;
-    });
-    releaseWorker(worker);
-    res.json(r);
-  } catch (e) {
-    recycleWorker(worker).catch(() => {});
-    res.status(500).json({ error: String(e && e.message || e) });
-  }
-});
-
-app.post('/diag' , checkAuth, express.raw({ type: 'image/*', limit: '12mb' }), async (req, res) => {
-  if (!Buffer.isBuffer(req.body) || req.body.length < 100) return res.status(400).json({ error: 'Invalid image payload' });
-  const worker = await acquireWorker();
-  if (!worker) return res.status(429).json({ error: 'busy' });
-  try {
-    const r = await worker.page.evaluate(async (imgB64) => {
-      const captured = [];
-      const origBatch = window.translateBatch;
-      window.translateBatch = async (texts, sl) => { captured.push.apply(captured, texts); return origBatch(texts, sl); };
-      let err = null, res2 = null;
-      try { res2 = await window.TR.runCloud(imgB64, 'en'); } catch (e) { err = String(e && e.message || e); }
-      return { captured: captured, err: err, n: res2 && res2.n, leftover: res2 && res2.leftover };
-    }, req.body.toString('base64'));
-    releaseWorker(worker);
-    res.json(r);
-  } catch (e) {
-    recycleWorker(worker).catch(() => {});
-    res.status(500).json({ error: String(e && e.message || e) });
-  }
-});
 
 // Single page processing
 async function processBuffer(buf, srcLang) {
