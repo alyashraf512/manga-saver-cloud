@@ -9,7 +9,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = parseInt(process.env.PORT || '7860', 10);
 const TOKEN = (process.env.TOKEN || '').trim();
 const POOL_SIZE = Math.min(3, Math.max(1, parseInt(process.env.POOL_SIZE || '2', 10)));
-const MAX_QUEUE = 12;
+const MAX_QUEUE = 4;
 
 const app = express();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 12 * 1024 * 1024, files: 4 } });
