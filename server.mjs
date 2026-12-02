@@ -97,10 +97,9 @@ async function recycleWorker(w) {
 }
 
 // Server-side translation with provider chain (gtx -> MyMemory)
-async function trGtx(texts, sl) {
-  const qs = texts.map(t => 'q=' + encodeURIComponent(t)).join('&');
+async function trGtxOne(text, sl) {
   const u = 'https://translate.googleapis.com/translate_a/single?client=gtx&sl=' +
-    encodeURIComponent(sl) + '&tl=ar&dt=t&' + qs;
+    encodeURIComponent(sl) + '&tl=ar&dt=t&q=' + encodeURIComponent(text);
   const ctrl = new AbortController();
   const to = setTimeout(() => ctrl.abort(), 15000);
   try {
@@ -108,12 +107,7 @@ async function trGtx(texts, sl) {
     if (!r.ok) throw new Error('gtx ' + r.status);
     const j = await r.json();
     if (!Array.isArray(j) || !Array.isArray(j[0])) throw new Error('gtx bad shape');
-    const first = j[0];
-    // single-q returns [[seg,...]] ; multi-q returns [[ [seg..] ], [ [seg..] ], ...]
-    if (texts.length === 1) {
-      return [first.map(s => s[0]).join('')];
-    }
-    return first.map(segs => segs.map(s => s[0]).join(''));
+    return j[0].map(s => s[0]).join('');
   } finally { clearTimeout(to); }
 }
 
@@ -136,21 +130,20 @@ app.post('/translate', checkAuth, express.json({ limit: '1mb' }), async (req, re
   const texts = Array.isArray(req.body && req.body.texts) ? req.body.texts.slice(0, 40).map(String) : [];
   const sl = ['en', 'ja', 'ko', 'zh', 'es'].includes(req.body && req.body.sl) ? req.body.sl : 'en';
   if (!texts.length) return res.json({ translations: [] });
-  try {
-    const tr = await trGtx(texts, sl);
-    if (tr.length === texts.length && tr.every(t => typeof t === 'string')) {
-      return res.json({ translations: tr, provider: 'gtx' });
-    }
-    throw new Error('gtx count mismatch');
-  } catch (e) {
-    console.log('gtx failed:', e.message);
+  const results = await Promise.all(texts.map(async (t) => {
+    try { return await trGtxOne(t, sl); } catch (e) { return null; }
+  }));
+  if (results.every(t => typeof t === 'string')) {
+    return res.json({ translations: results, provider: 'gtx' });
   }
+  console.log('gtx partial/total failure, falling back to mymemory');
   const out = [];
-  for (const t of texts) {
-    try { out.push(await trMyMemory(t, sl)); }
+  for (let i = 0; i < texts.length; i++) {
+    if (typeof results[i] === 'string') { out.push(results[i]); continue; }
+    try { out.push(await trMyMemory(texts[i], sl)); }
     catch (e) { out.push(''); }
   }
-  res.json({ translations: out, provider: 'mymemory' });
+  res.json({ translations: out, provider: 'mixed' });
 });
 
 // Auth Middleware
