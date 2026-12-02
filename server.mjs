@@ -97,6 +97,36 @@ async function recycleWorker(w) {
 }
 
 // Server-side translation with provider chain (gtx -> MyMemory)
+async function trGemini(texts, sl) {
+  const key = (process.env.GEMINI_KEY || '').trim();
+  if (!key) throw new Error('no GEMINI_KEY');
+  const numbered = texts.map((t, i) => (i + 1) + '. ' + t).join('\n');
+  const prompt = 'Translate each numbered webtoon speech-bubble text below from ' + sl +
+    ' to Arabic. Return ONLY a JSON array of ' + texts.length +
+    ' strings in the same order, no numbering, no commentary. Keep character names as-is.\n\n' + numbered;
+  const ctrl = new AbortController();
+  const to = setTimeout(() => ctrl.abort(), 30000);
+  try {
+    const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash-lite:generateContent?key=' + key, {
+      method: 'POST',
+      signal: ctrl.signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: { temperature: 0.2 }
+      })
+    });
+    if (!r.ok) throw new Error('gemini ' + r.status + ' ' + (await r.text()).slice(0, 120));
+    const j = await r.json();
+    let txt = (((j.candidates || [])[0] || {}).content || {}).parts;
+    txt = txt && txt[0] && txt[0].text ? txt[0].text : '';
+    txt = txt.replace(/```json|```/g, '').trim();
+    const arr = JSON.parse(txt.slice(txt.indexOf('['), txt.lastIndexOf(']') + 1));
+    if (!Array.isArray(arr) || arr.length !== texts.length) throw new Error('gemini count mismatch');
+    return arr.map(String);
+  } finally { clearTimeout(to); }
+}
+
 async function trGtxOne(text, sl) {
   const u = 'https://translate.googleapis.com/translate_a/single?client=gtx&sl=' +
     encodeURIComponent(sl) + '&tl=ar&dt=t&q=' + encodeURIComponent(text);
@@ -130,6 +160,12 @@ app.post('/translate', checkAuth, express.json({ limit: '1mb' }), async (req, re
   const texts = Array.isArray(req.body && req.body.texts) ? req.body.texts.slice(0, 40).map(String) : [];
   const sl = ['en', 'ja', 'ko', 'zh', 'es'].includes(req.body && req.body.sl) ? req.body.sl : 'en';
   if (!texts.length) return res.json({ translations: [] });
+  try {
+    const tr = await trGemini(texts, sl);
+    return res.json({ translations: tr, provider: 'gemini' });
+  } catch (e) {
+    console.log('gemini unavailable:', e.message);
+  }
   const results = await Promise.all(texts.map(async (t) => {
     try { return await trGtxOne(t, sl); } catch (e) { return null; }
   }));
