@@ -200,6 +200,21 @@ function typesetIn(ctx, text, x, y, w, h, col, base) {
   });
 }
 
+// Strip printed site watermarks that leak into bubble text (e.g. tiled domain names)
+function cleanWatermark(t) {
+  if (!t) return t;
+  t = String(t)
+    .replace(/looking to read free[^.!?\n]*/gi, ' ')
+    .replace(/(?:[A-Z0-9][A-Z0-9-]*\.)+(?:COM|NET|IO|ORG|XYZ|VIP|CC|ME|TV)\b/gi, ' ')
+    .replace(/truyenhentai\w*|manga18fx\w*|hentaits\w*/gi, ' ')
+    .replace(/\b[A-Z0-9]{6,}(?:MANGA|HENTAI|TRUYEN|TOON|18FX)[A-Z0-9]*\b/g, ' ')
+    .replace(/\b(?:MANGA|HENTAI|TRUYEN|TOON)[A-Z0-9]{4,}\b/g, ' ')
+    .replace(/\b[A-Z0-9]{14,}\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return t;
+}
+
 async function translateBatch(texts, sl) {
   if (!texts.length) return [];
   if (typeof window.MGN !== 'undefined' && MGN.translateAll) {
@@ -333,6 +348,7 @@ async function processCore(b64, lang) {
       if (dup) continue;
 
       var txt = await ocrBubbleCrop(w6, oc, Lx, fx, cjk);
+      txt = cleanWatermark(txt);
       if (!txt) continue;
 
       seenBoxes.push({ x0: fx.x0, y0: fx.y0, x1: fx.x1, y1: fx.y1 });
