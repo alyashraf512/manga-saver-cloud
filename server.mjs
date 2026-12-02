@@ -218,7 +218,7 @@ async function processBuffer(buf, srcLang) {
       new Promise((_, rej) => setTimeout(() => rej(new Error('Page OCR timeout')), 75000))
     ]);
     const sec = ((Date.now() - t0) / 1000).toFixed(2);
-    if (worker.jobs >= 80) {
+    if (worker.jobs >= Math.max(1, parseInt(process.env.RECYCLE_EVERY || '3', 10))) {
       recycleWorker(worker).catch(() => {});
     } else {
       releaseWorker(worker);
